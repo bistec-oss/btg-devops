@@ -12,6 +12,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/appservice/armappservice/v2"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/monitor/armmonitor"
+	"github.com/chanbistec/btg-devops/provider"
 	"github.com/spf13/cobra"
 )
 
@@ -55,6 +56,7 @@ func init() {
 	appServicePlanCmd.Flags().StringVar(&flagSubscriptionID, "subscription-id", "", "Azure Subscription ID (overrides AZURE_SUBSCRIPTION_ID env var)")
 	appServicePlanCmd.Flags().StringVar(&flagResourceGroup, "resource-group", "", "Filter by resource group (optional)")
 	appServicePlanCmd.Flags().StringVar(&flagOutput, "output", "table", "Output format: table or json")
+	provider.Register("azure", appServicePlanProviderAdapter{})
 }
 
 func runAppServicePlan(cmd *cobra.Command, args []string) error {
@@ -69,19 +71,36 @@ func runAppServicePlan(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("azure auth failed: %w", err)
 	}
 
+	report, err := computeAppServicePlanFindings(ctx, cred, subID)
+	if err != nil {
+		return err
+	}
+
+	switch flagOutput {
+	case "json":
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(report)
+	default:
+		printASPReport(report)
+	}
+	return nil
+}
+
+func computeAppServicePlanFindings(ctx context.Context, cred *azidentity.DefaultAzureCredential, subID string) (ASPReport, error) {
 	planClient, err := armappservice.NewPlansClient(subID, cred, nil)
 	if err != nil {
-		return fmt.Errorf("creating app service plan client: %w", err)
+		return ASPReport{}, fmt.Errorf("creating app service plan client: %w", err)
 	}
 
 	webClient, err := armappservice.NewWebAppsClient(subID, cred, nil)
 	if err != nil {
-		return fmt.Errorf("creating web apps client: %w", err)
+		return ASPReport{}, fmt.Errorf("creating web apps client: %w", err)
 	}
 
 	metricsClient, err := armmonitor.NewMetricsClient(subID, cred, nil)
 	if err != nil {
-		return fmt.Errorf("creating metrics client: %w", err)
+		return ASPReport{}, fmt.Errorf("creating metrics client: %w", err)
 	}
 
 	fmt.Fprintf(os.Stderr, "Fetching App Service Plans for subscription %s...\n", subID)
@@ -90,7 +109,7 @@ func runAppServicePlan(cmd *cobra.Command, args []string) error {
 	for pager.More() {
 		page, err := pager.NextPage(ctx)
 		if err != nil {
-			return fmt.Errorf("listing app service plans: %w", err)
+			return ASPReport{}, fmt.Errorf("listing app service plans: %w", err)
 		}
 		plans = append(plans, page.Value...)
 	}
@@ -132,16 +151,131 @@ func runAppServicePlan(cmd *cobra.Command, args []string) error {
 	}
 
 	report := analyzeASPs(ctx, plans, planAppCount, webClient, planClient, metricsClient)
+	return report, nil
+}
 
-	switch flagOutput {
-	case "json":
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetIndent("", "  ")
-		return enc.Encode(report)
-	default:
-		printASPReport(report)
+// AnalyzeASPsData runs ASP checks without metrics — no Azure calls.
+// Skips the over-provisioned CPU/memory check (requires Azure Monitor).
+func AnalyzeASPsData(plans []*armappservice.Plan, planAppCount map[string]int) ASPReport {
+	report := ASPReport{
+		Summary: ASPSummary{
+			TotalPlans:         len(plans),
+			FindingsBySeverity: map[string]int{},
+			BySKU:              map[string]int{},
+		},
 	}
-	return nil
+	for _, plan := range plans {
+		name := deref(plan.Name)
+		rg := ""
+		if plan.ID != nil {
+			rg = extractResourceGroup(*plan.ID)
+		}
+		skuName := ""
+		skuTier := ""
+		if plan.SKU != nil {
+			skuName = deref(plan.SKU.Name)
+			skuTier = deref(plan.SKU.Tier)
+		}
+		report.Summary.BySKU[skuName]++
+
+		appCount := 0
+		if plan.ID != nil {
+			appCount = planAppCount[strings.ToLower(*plan.ID)]
+		}
+		if appCount == 0 && plan.Properties != nil && plan.Properties.NumberOfSites != nil {
+			appCount = int(*plan.Properties.NumberOfSites)
+		}
+		if appCount == 0 {
+			report.Summary.EmptyPlans++
+			cost := skuMonthlyCostUSD[skuName]
+			workers := 1
+			if plan.SKU != nil && plan.SKU.Capacity != nil {
+				workers = int(*plan.SKU.Capacity)
+			}
+			waste := cost * float64(workers)
+			report.Summary.EstimatedWasteUSD += waste
+			sev := Critical
+			if strings.EqualFold(skuTier, "Free") || strings.EqualFold(skuTier, "Shared") {
+				sev = Info
+			}
+			desc := fmt.Sprintf("Plan '%s' (%s) has no apps deployed", name, skuName)
+			if waste > 0 {
+				desc += fmt.Sprintf(" — wasting ~$%.0f/mo", waste)
+			}
+			report.addASPFinding(ASPFinding{
+				Severity: sev, Category: "Empty Plan",
+				PlanName: name, ResourceGroup: rg, SKU: skuName,
+				Description:    desc,
+				Recommendation: "Delete the empty App Service Plan to stop incurring charges",
+			})
+		}
+
+		if (strings.HasPrefix(skuTier, "Premium") || strings.HasPrefix(skuTier, "Isolated")) && appCount > 0 && appCount <= 2 {
+			report.addASPFinding(ASPFinding{
+				Severity: Info, Category: "SKU Right-Sizing",
+				PlanName: name, ResourceGroup: rg, SKU: skuName,
+				Description:    fmt.Sprintf("Plan '%s' (%s tier) hosts only %d app(s) — may be over-specced", name, skuTier, appCount),
+				Recommendation: "Evaluate if a Standard tier plan would suffice for the workload",
+			})
+		}
+
+		if (strings.EqualFold(skuTier, "Free") || strings.EqualFold(skuTier, "Shared")) && appCount > 0 {
+			report.addASPFinding(ASPFinding{
+				Severity: Warning, Category: "No SLA",
+				PlanName: name, ResourceGroup: rg, SKU: skuName,
+				Description:    fmt.Sprintf("Plan '%s' uses %s tier with %d app(s) — no SLA guarantee", name, skuTier, appCount),
+				Recommendation: "Upgrade to Basic or Standard tier for production workloads with SLA",
+			})
+		}
+
+		workers := 1
+		if plan.SKU != nil && plan.SKU.Capacity != nil {
+			workers = int(*plan.SKU.Capacity)
+		}
+		if workers >= 4 {
+			report.addASPFinding(ASPFinding{
+				Severity: Info, Category: "Autoscale",
+				PlanName: name, ResourceGroup: rg, SKU: fmt.Sprintf("%s x%d", skuName, workers),
+				Description:    fmt.Sprintf("Plan '%s' has %d fixed workers — consider autoscale", name, workers),
+				Recommendation: "Enable autoscale to dynamically adjust capacity and reduce costs during low-traffic periods",
+			})
+		}
+	}
+	return report
+}
+
+// ---------- provider registration ----------
+
+type appServicePlanProviderAdapter struct{}
+
+func (appServicePlanProviderAdapter) Name() string { return "appserviceplan" }
+
+func (appServicePlanProviderAdapter) Run(ctx context.Context) ([]provider.Finding, error) {
+	subID := getSubscriptionID()
+	if subID == "" {
+		return nil, fmt.Errorf("subscription ID required: set --subscription-id or AZURE_SUBSCRIPTION_ID env var")
+	}
+	cred, err := azidentity.NewDefaultAzureCredential(nil)
+	if err != nil {
+		return nil, fmt.Errorf("azure auth failed: %w", err)
+	}
+	report, err := computeAppServicePlanFindings(ctx, cred, subID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]provider.Finding, len(report.Findings))
+	for i, f := range report.Findings {
+		out[i] = provider.Finding{
+			Provider:       "azure",
+			Service:        "App Service Plan",
+			Severity:       provider.Severity(f.Severity),
+			Category:       f.Category,
+			Resource:       f.PlanName,
+			Description:    f.Description,
+			Recommendation: f.Recommendation,
+		}
+	}
+	return out, nil
 }
 
 // Approximate monthly costs by SKU tier

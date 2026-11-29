@@ -1,0 +1,244 @@
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+select { color-scheme: dark; }
+select option {
+  background: #0b1030;
+  color: #E8ECF8;
+}
+
+@media print {
+  body { background: #fff !important; color: #111 !important; }
+  aside, header button, nav { display: none !important; }
+  main { overflow: visible !important; padding: 16px !important; }
+}
+
+:root {
+  --bg:       #0B1930;
+  --sb:       rgba(5, 9, 26, 0.45);
+  --card:     rgba(255, 255, 255, 0);
+  --card2:    rgba(255, 255, 255, 0.06);
+  --border:   rgba(255, 255, 255, 0.30);
+  --accent:   #00C2FF;
+  --accent2:  #7B5EA7;
+  --text:     #E8ECF8;
+  --muted:    #A0AECF;
+  --dim:      #4A5580;
+  --crit:     #FF4757;
+  --warn:     #FFA502;
+  --good:     #2ED573;
+  --info:     #54A0FF;
+  --tooltip-bg:     rgba(10, 15, 40, 0.95);
+  --tooltip-border: rgba(255, 255, 255, 0.15);
+  --skel-base:  rgba(255, 255, 255, 0.06);
+  --skel-shine: rgba(255, 255, 255, 0.14);
+}
+
+/* ── Ambient background orbs ─────────────────────────────────── */
+html {
+  height: 100%;
+  background:
+    radial-gradient(ellipse 900px 700px at 8%   5%,  rgba(0, 194, 255, 0.22) 0%, transparent 60%),
+    radial-gradient(ellipse 700px 800px at 92%  92%, rgba(123, 94, 167, 0.28) 0%, transparent 60%),
+    radial-gradient(ellipse 600px 500px at 55%  45%, rgba(0,  184, 148, 0.10) 0%, transparent 60%),
+    #0B1930;
+}
+
+body {
+  height: 100%;
+  background: transparent;
+  color: var(--text);
+  font-family: 'Segoe UI', -apple-system, system-ui, sans-serif;
+  font-size: 13px;
+  overflow: hidden;
+}
+
+/* ── Glass — dark mode (default) ────────────────────────────── */
+/* "Liquid glass": a soft, slowly-drifting light-blob sits under the base
+   tint (background-position animates it), a stronger blur+saturate gives
+   the frosted depth, and two opposing inset highlights fake the chromatic
+   edge you get off curved glass — cyan catching the light on one corner,
+   a warm rim losing it on the other. */
+.glass {
+  position:                relative;
+  z-index:                 1;
+  background-color:        rgba(255, 255, 255, 0.06) !important;
+  background-image:        radial-gradient(closest-side, rgba(63,97,190,0.55), rgba(19,33,77,0.28) 45%, transparent 72%);
+  background-repeat:       no-repeat;
+  background-size:         180% 180%;
+  background-position:     -10% -25%;
+  backdrop-filter:         blur(26px) saturate(200%);
+  -webkit-backdrop-filter: blur(26px) saturate(200%);
+  border:                  1px solid rgba(255, 255, 255, 0.15); /* no !important — inline colored borders win */
+  border-radius:           16px;
+  box-shadow:
+    0 8px 32px rgba(0, 0, 0, 0.35),
+    inset 0 1px 0 rgba(255,255,255,0.16),
+    inset 1px 0 0 rgba(0,194,255,0.08),
+    inset -1px -1px 0 rgba(123,94,167,0.10);
+  animation: liquidDrift 18s ease-in-out infinite alternate;
+}
+
+.glass-sb {
+  background-color:        rgba(255, 255, 255, 0.04) !important;
+  background-image:        radial-gradient(closest-side, rgba(63,97,190,0.32), transparent 70%);
+  background-repeat:       no-repeat;
+  background-size:         220% 220%;
+  background-position:     -20% -30%;
+  backdrop-filter:         blur(26px) saturate(200%);
+  -webkit-backdrop-filter: blur(26px) saturate(200%);
+  border-right:            1px solid rgba(255, 255, 255, 0.12);
+  box-shadow:              4px 0 32px rgba(0, 0, 0, 0.3);
+  animation: liquidDrift 22s ease-in-out infinite alternate;
+}
+
+@keyframes liquidDrift {
+  from { background-position: -10% -25%; }
+  to   { background-position: 55%  40%; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .glass, .glass-sb { animation: none; }
+}
+
+/* ── Tab pills — dark mode (default) ────────────────────────── */
+.tab-pill {
+  background:              rgba(255, 255, 255, 0.10);
+  backdrop-filter:         blur(12px) saturate(160%);
+  -webkit-backdrop-filter: blur(12px) saturate(160%);
+  border:                  1px solid rgba(255, 255, 255, 0.22);
+  border-radius:           999px;
+  box-shadow:              0 2px 12px rgba(0, 0, 0, 0.18), inset 0 1px 0 rgba(255,255,255,0.18);
+  transition:              all 0.18s ease;
+}
+
+/* ── Light theme overrides ───────────────────────────────────── */
+:root[data-theme="light"] {
+  --bg:      #EDF1FF;
+  --sb:      rgba(215, 225, 255, 0.82);
+  --card:    rgba(255, 255, 255, 0.39);
+  --card2:   rgba(235, 242, 255, 0.82);
+  --border:  rgba(255, 255, 255, 0.30);
+  --accent:  #0094CC;
+  --accent2: #6B4F9A;
+  --text:    #0D1533;
+  --muted:   #445580;
+  --dim:     #8892CC;
+  --crit:    #D63040;
+  --warn:    #CC7A00;
+  --good:    #1A9E50;
+  --info:    #1A6ECC;
+  --tooltip-bg:     rgba(255, 255, 255, 0.96);
+  --tooltip-border: rgba(100, 130, 210, 0.25);
+  --skel-base:  rgba(80, 100, 180, 0.08);
+  --skel-shine: rgba(80, 100, 180, 0.16);
+}
+html[data-theme="light"] {
+  background:
+    radial-gradient(ellipse 900px 700px at 8%   5%,  rgba(0, 194, 255, 0.10) 0%, transparent 60%),
+    radial-gradient(ellipse 700px 800px at 92%  92%, rgba(123, 94, 167, 0.12) 0%, transparent 60%),
+    radial-gradient(ellipse 600px 500px at 55%  45%, rgba(0, 184, 148, 0.05) 0%, transparent 60%),
+    #EDF1FF;
+}
+
+[data-theme="light"] .glass {
+  background-color:        rgba(255, 255, 255, 0.72) !important;
+  background-image:        radial-gradient(closest-side, rgba(255,255,255,0.9), rgba(255,255,255,0.2) 45%, transparent 72%);
+  background-repeat:       no-repeat;
+  background-size:         180% 180%;
+  background-position:     -10% -25%;
+  backdrop-filter:         blur(28px) saturate(220%);
+  -webkit-backdrop-filter: blur(28px) saturate(220%);
+  /* border NOT overridden here — inline colored borders take effect */
+  box-shadow:
+    0 4px 20px rgba(80, 100, 180, 0.10),
+    0 1px 4px rgba(0,0,0,0.05),
+    inset 0 1px 0 rgba(255,255,255,0.95),
+    inset 1px 0 0 rgba(0,148,204,0.12),
+    inset -1px -1px 0 rgba(107,79,154,0.10);
+  animation: liquidDrift 18s ease-in-out infinite alternate;
+}
+
+[data-theme="light"] .glass-sb {
+  background-color:        rgba(225, 232, 255, 0.82) !important;
+  background-image:        radial-gradient(closest-side, rgba(255,255,255,0.6), transparent 70%);
+  background-repeat:       no-repeat;
+  background-size:         220% 220%;
+  background-position:     -20% -30%;
+  backdrop-filter:         blur(28px) saturate(220%);
+  -webkit-backdrop-filter: blur(28px) saturate(220%);
+  border-right:            1px solid rgba(150, 170, 230, 0.30);
+  box-shadow:              4px 0 20px rgba(80, 100, 180, 0.08);
+  animation: liquidDrift 22s ease-in-out infinite alternate;
+}
+
+[data-theme="light"] .tab-pill {
+  /* tab pills handled by inline styles — no override needed */
+}
+
+/* ── Light mode chart tooltips ───────────────────────────────── */
+[data-theme="light"] .recharts-tooltip-wrapper .recharts-default-tooltip {
+  background: rgba(255, 255, 255, 0.96) !important;
+  border:     1px solid rgba(100, 130, 210, 0.25) !important;
+  color:      #0D1533 !important;
+  box-shadow: 0 4px 16px rgba(80, 100, 180, 0.12) !important;
+}
+[data-theme="light"] .recharts-tooltip-wrapper .recharts-default-tooltip .recharts-tooltip-label {
+  color: #0D1533 !important;
+}
+[data-theme="light"] .recharts-tooltip-wrapper .recharts-default-tooltip .recharts-tooltip-item {
+  color: #445580 !important;
+}
+
+/* ── Light mode recharts axis/grid text ─────────────────────── */
+[data-theme="light"] .recharts-cartesian-axis-tick text {
+  fill: #445580 !important;
+}
+[data-theme="light"] .recharts-legend-item-text {
+  color: #445580 !important;
+}
+
+/* ── Card hover lift ─────────────────────────────────────────── */
+.dash-card {
+  transition: transform 0.2s ease, filter 0.2s ease;
+}
+.dash-card:hover {
+  transform: translateY(-3px);
+  filter: brightness(1.09);
+}
+
+/* ── Content entrance ────────────────────────────────────────── */
+@keyframes fadeSlideIn {
+  from { opacity: 0; transform: translateY(6px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+.fade-in {
+  animation: fadeSlideIn 0.35s ease both;
+}
+
+/* ── Skeleton shimmer ────────────────────────────────────────── */
+@keyframes skeletonShimmer {
+  0%   { background-position: -300px 0; }
+  100% { background-position: 300px 0; }
+}
+.skel {
+  border-radius: 6px;
+  background: linear-gradient(90deg, var(--skel-base) 25%, var(--skel-shine) 37%, var(--skel-base) 63%);
+  background-size: 600px 100%;
+  animation: skeletonShimmer 1.4s ease-in-out infinite;
+}
+
+/* ── Scrollbars ──────────────────────────────────────────────── */
+::-webkit-scrollbar { width: 4px; height: 4px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: rgba(0, 194, 255, 0.25); border-radius: 2px; }
+
+button { font-family: inherit; cursor: pointer; }
+a { color: inherit; text-decoration: none; }
+
+/* ── Print styles (Reports PDF) ─────────────────────────── */
+@media print {
+  body { background: #fff !important; color: #000 !important; }
+  .no-print { display: none !important; }
+  .glass, .glass-sb { background: #fff !important; border: 1px solid #ddd !important; box-shadow: none !important; backdrop-filter: none !important; }
+  * { color-adjust: exact; -webkit-print-color-adjust: exact; }
+}

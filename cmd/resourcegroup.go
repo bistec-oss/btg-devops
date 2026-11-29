@@ -13,6 +13,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/resources/armlocks"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/resources/armresources"
+	"github.com/chanbistec/btg-devops/provider"
 	"github.com/spf13/cobra"
 )
 
@@ -54,6 +55,7 @@ func init() {
 	analyzeCmd.AddCommand(resourceGroupCmd)
 	resourceGroupCmd.Flags().StringVar(&flagSubscriptionID, "subscription-id", "", "Azure Subscription ID (overrides AZURE_SUBSCRIPTION_ID env var)")
 	resourceGroupCmd.Flags().StringVar(&flagOutput, "output", "table", "Output format: table or json")
+	provider.Register("azure", resourceGroupProviderAdapter{})
 }
 
 // Naming convention: lowercase alphanumeric with hyphens, starting with a letter or "rg-" prefix
@@ -74,19 +76,36 @@ func runResourceGroup(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("azure auth failed: %w", err)
 	}
 
+	report, err := computeResourceGroupFindings(ctx, cred, subID)
+	if err != nil {
+		return err
+	}
+
+	switch flagOutput {
+	case "json":
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(report)
+	default:
+		printRGReport(report)
+	}
+	return nil
+}
+
+func computeResourceGroupFindings(ctx context.Context, cred *azidentity.DefaultAzureCredential, subID string) (RGReport, error) {
 	rgClient, err := armresources.NewResourceGroupsClient(subID, cred, nil)
 	if err != nil {
-		return fmt.Errorf("creating resource groups client: %w", err)
+		return RGReport{}, fmt.Errorf("creating resource groups client: %w", err)
 	}
 
 	resClient, err := armresources.NewClient(subID, cred, nil)
 	if err != nil {
-		return fmt.Errorf("creating resources client: %w", err)
+		return RGReport{}, fmt.Errorf("creating resources client: %w", err)
 	}
 
 	locksClient, err := armlocks.NewManagementLocksClient(subID, cred, nil)
 	if err != nil {
-		return fmt.Errorf("creating locks client: %w", err)
+		return RGReport{}, fmt.Errorf("creating locks client: %w", err)
 	}
 
 	fmt.Fprintf(os.Stderr, "Fetching Resource Groups for subscription %s...\n", subID)
@@ -102,7 +121,7 @@ func runResourceGroup(cmd *cobra.Command, args []string) error {
 	for pager.More() {
 		page, err := pager.NextPage(ctx)
 		if err != nil {
-			return fmt.Errorf("listing resource groups: %w", err)
+			return RGReport{}, fmt.Errorf("listing resource groups: %w", err)
 		}
 		for _, rg := range page.Value {
 			tags := map[string]*string{}
@@ -211,15 +230,41 @@ func runResourceGroup(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	switch flagOutput {
-	case "json":
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetIndent("", "  ")
-		return enc.Encode(report)
-	default:
-		printRGReport(report)
+	return report, nil
+}
+
+// ---------- provider registration ----------
+
+type resourceGroupProviderAdapter struct{}
+
+func (resourceGroupProviderAdapter) Name() string { return "resourcegroup" }
+
+func (resourceGroupProviderAdapter) Run(ctx context.Context) ([]provider.Finding, error) {
+	subID := getSubscriptionID()
+	if subID == "" {
+		return nil, fmt.Errorf("subscription ID required: set --subscription-id or AZURE_SUBSCRIPTION_ID env var")
 	}
-	return nil
+	cred, err := azidentity.NewDefaultAzureCredential(nil)
+	if err != nil {
+		return nil, fmt.Errorf("azure auth failed: %w", err)
+	}
+	report, err := computeResourceGroupFindings(ctx, cred, subID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]provider.Finding, len(report.Findings))
+	for i, f := range report.Findings {
+		out[i] = provider.Finding{
+			Provider:       "azure",
+			Service:        "Resource Groups",
+			Severity:       provider.Severity(f.Severity),
+			Category:       f.Category,
+			Resource:       f.ResourceGroup,
+			Description:    f.Description,
+			Recommendation: f.Recommendation,
+		}
+	}
+	return out, nil
 }
 
 func isRGEmpty(ctx context.Context, client *armresources.Client, rgName string) (bool, error) {
@@ -249,6 +294,76 @@ func rgHasLock(ctx context.Context, client *armlocks.ManagementLocksClient, rgNa
 func (r *RGReport) addRGFinding(f RGFinding) {
 	r.Findings = append(r.Findings, f)
 	r.Summary.FindingsBySeverity[string(f.Severity)]++
+}
+
+// RGInput holds pre-fetched resource group data for testable analysis.
+type RGInput struct {
+	Name     string
+	Location string
+	Tags     map[string]*string
+	IsEmpty  bool
+	HasLock  bool
+}
+
+// AnalyzeRGFindings runs resource group checks on pre-fetched data — no Azure calls.
+func AnalyzeRGFindings(rgs []RGInput) []RGFinding {
+	var findings []RGFinding
+	for _, rg := range rgs {
+		if rg.IsEmpty {
+			findings = append(findings, RGFinding{
+				Severity: Warning, Category: "Empty Resource Group",
+				ResourceGroup: rg.Name, Location: rg.Location,
+				Description:    fmt.Sprintf("Resource group '%s' contains no resources", rg.Name),
+				Recommendation: "Delete empty resource groups to reduce clutter and improve governance",
+			})
+		}
+
+		missingTags := []string{}
+		for _, tag := range requiredTags {
+			found := false
+			for k := range rg.Tags {
+				if strings.EqualFold(k, tag) {
+					found = true
+					break
+				}
+			}
+			if !found {
+				missingTags = append(missingTags, tag)
+			}
+		}
+		if len(missingTags) > 0 {
+			sev := Warning
+			if len(rg.Tags) == 0 {
+				sev = Critical
+			}
+			findings = append(findings, RGFinding{
+				Severity: sev, Category: "Tag Compliance",
+				ResourceGroup: rg.Name, Location: rg.Location,
+				Description:    fmt.Sprintf("Resource group '%s' missing tags: %s", rg.Name, strings.Join(missingTags, ", ")),
+				Recommendation: "Add required tags (environment, owner, project) for cost tracking and governance",
+			})
+		}
+
+		nameLower := strings.ToLower(rg.Name)
+		if !rgNamingRegex.MatchString(nameLower) {
+			findings = append(findings, RGFinding{
+				Severity: Info, Category: "Naming Convention",
+				ResourceGroup: rg.Name, Location: rg.Location,
+				Description:    fmt.Sprintf("Resource group '%s' doesn't follow naming convention (lowercase alphanumeric with hyphens)", rg.Name),
+				Recommendation: "Use consistent naming like 'rg-<project>-<env>-<region>' for better organization",
+			})
+		}
+
+		if !rg.IsEmpty && !rg.HasLock {
+			findings = append(findings, RGFinding{
+				Severity: Info, Category: "Missing Lock",
+				ResourceGroup: rg.Name, Location: rg.Location,
+				Description:    fmt.Sprintf("Resource group '%s' has no management lock", rg.Name),
+				Recommendation: "Add a CanNotDelete or ReadOnly lock to protect critical resource groups from accidental deletion",
+			})
+		}
+	}
+	return findings
 }
 
 func printRGReport(report RGReport) {

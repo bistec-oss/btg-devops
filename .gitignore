@@ -1,1 +1,36 @@
 btg-devops/btg-devops
+btg-devops.exe
+btg-devops
+.env
+
+# web/ — Next.js app
+web/node_modules/
+web/.next/
+web/.env.local
+web/.env.docker
+web/*.db
+web/*.db-shm
+web/*.db-wal
+web/tsconfig.tsbuildinfo
+
+# Subagent-driven-development scratch workspaces
+.superpowers/
+
+# Local git worktrees for isolated plan execution
+.worktrees/
+
+# scripts/pp-governance-agent.js output — real customer findings, never committed
+/out/
+/state/
+
+# R6 cloud-credential-review artifact — principal/role IDs, not for commit
+web/role_assignments.json
+
+# Playwright E2E
+web/test-results/
+web/playwright-report/
+web/blob-report/
+web/.playwright/
+
+# graphify knowledge-graph build output
+graphify-out/

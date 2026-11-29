@@ -10,6 +10,7 @@ import (
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/appservice/armappservice/v2"
+	"github.com/chanbistec/btg-devops/provider"
 	"github.com/spf13/cobra"
 )
 
@@ -63,6 +64,7 @@ func init() {
 	functionsCmd.Flags().StringVar(&flagSubscriptionID, "subscription-id", "", "Azure Subscription ID (overrides AZURE_SUBSCRIPTION_ID env var)")
 	functionsCmd.Flags().StringVar(&flagResourceGroup, "resource-group", "", "Filter by resource group (optional)")
 	functionsCmd.Flags().StringVar(&flagOutput, "output", "table", "Output format: table or json")
+	provider.Register("azure", functionsProviderAdapter{})
 }
 
 func runFunctions(cmd *cobra.Command, args []string) error {
@@ -77,14 +79,32 @@ func runFunctions(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("azure auth failed: %w", err)
 	}
 
+	report, err := computeFunctionsFindings(ctx, cred, subID)
+	if err != nil {
+		return err
+	}
+
+	switch flagOutput {
+	case "json":
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(report)
+	default:
+		printFunctionsTable(report)
+	}
+
+	return nil
+}
+
+func computeFunctionsFindings(ctx context.Context, cred *azidentity.DefaultAzureCredential, subID string) (FunctionsReport, error) {
 	webClient, err := armappservice.NewWebAppsClient(subID, cred, nil)
 	if err != nil {
-		return fmt.Errorf("creating web apps client: %w", err)
+		return FunctionsReport{}, fmt.Errorf("creating web apps client: %w", err)
 	}
 
 	plansClient, err := armappservice.NewPlansClient(subID, cred, nil)
 	if err != nil {
-		return fmt.Errorf("creating app service plans client: %w", err)
+		return FunctionsReport{}, fmt.Errorf("creating app service plans client: %w", err)
 	}
 
 	fmt.Fprintf(os.Stderr, "Fetching Function Apps for subscription %s...\n", subID)
@@ -94,7 +114,7 @@ func runFunctions(cmd *cobra.Command, args []string) error {
 	for pager.More() {
 		page, err := pager.NextPage(ctx)
 		if err != nil {
-			return fmt.Errorf("listing web apps: %w", err)
+			return FunctionsReport{}, fmt.Errorf("listing web apps: %w", err)
 		}
 		for _, app := range page.Value {
 			if app.Kind != nil && strings.Contains(strings.ToLower(*app.Kind), "functionapp") {
@@ -342,12 +362,7 @@ func runFunctions(cmd *cobra.Command, args []string) error {
 			}
 		}
 
-		// 7. Client certificate mode
-		if props.ClientCertEnabled != nil && *props.ClientCertEnabled {
-			// Good — just note it
-		}
-
-		// 8. App state
+		// 7. App state
 		if props.State != nil && !strings.EqualFold(*props.State, "Running") {
 			findings = append(findings, FunctionsFinding{
 				Severity:       Info,
@@ -359,7 +374,7 @@ func runFunctions(cmd *cobra.Command, args []string) error {
 			})
 		}
 
-		// 9. Remote debugging
+		// 8. Remote debugging
 		if siteConfig != nil && siteConfig.RemoteDebuggingEnabled != nil && *siteConfig.RemoteDebuggingEnabled {
 			findings = append(findings, FunctionsFinding{
 				Severity:       Critical,
@@ -371,7 +386,7 @@ func runFunctions(cmd *cobra.Command, args []string) error {
 			})
 		}
 
-		// 10. FTP state
+		// 9. FTP state
 		if siteConfig != nil && siteConfig.FtpsState != nil {
 			ftps := string(*siteConfig.FtpsState)
 			if strings.EqualFold(ftps, "AllAllowed") {
@@ -395,17 +410,41 @@ func runFunctions(cmd *cobra.Command, args []string) error {
 		Summary:  summary,
 		Findings: findings,
 	}
+	return report, nil
+}
 
-	switch flagOutput {
-	case "json":
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetIndent("", "  ")
-		return enc.Encode(report)
-	default:
-		printFunctionsTable(report)
+// ---------- provider registration ----------
+
+type functionsProviderAdapter struct{}
+
+func (functionsProviderAdapter) Name() string { return "functions" }
+
+func (functionsProviderAdapter) Run(ctx context.Context) ([]provider.Finding, error) {
+	subID := getSubscriptionID()
+	if subID == "" {
+		return nil, fmt.Errorf("subscription ID required: set --subscription-id or AZURE_SUBSCRIPTION_ID env var")
 	}
-
-	return nil
+	cred, err := azidentity.NewDefaultAzureCredential(nil)
+	if err != nil {
+		return nil, fmt.Errorf("azure auth failed: %w", err)
+	}
+	report, err := computeFunctionsFindings(ctx, cred, subID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]provider.Finding, len(report.Findings))
+	for i, f := range report.Findings {
+		out[i] = provider.Finding{
+			Provider:       "azure",
+			Service:        "Functions",
+			Severity:       provider.Severity(f.Severity),
+			Category:       f.Category,
+			Resource:       f.FunctionApp,
+			Description:    f.Description,
+			Recommendation: f.Recommendation,
+		}
+	}
+	return out, nil
 }
 
 // extractLastSegment returns the last path segment of a resource ID.
@@ -415,6 +454,143 @@ func extractLastSegment(resourceID string) string {
 		return ""
 	}
 	return parts[len(parts)-1]
+}
+
+// FunctionAppInput consolidates all fields needed for testable analysis.
+type FunctionAppInput struct {
+	Name                   string
+	ResourceGroup          string
+	Kind                   string
+	State                  string
+	HTTPSOnly              bool
+	HasManagedIdentity     bool
+	ExtensionVersion       string
+	WorkerRuntime          string
+	Runtime                string
+	RuntimeVersion         string
+	AlwaysOn               bool
+	IsConsumptionPlan      bool
+	IsPremiumPlan          bool
+	HasVNETIntegration     bool
+	MinTLSVersion          string
+	RemoteDebuggingEnabled bool
+	FtpsState              string
+}
+
+// AnalyzeFunctionsData runs function app checks on pre-built input — no Azure calls.
+func AnalyzeFunctionsData(apps []FunctionAppInput) []FunctionsFinding {
+	var findings []FunctionsFinding
+	for _, app := range apps {
+		if app.ExtensionVersion != "" && app.ExtensionVersion != "~4" {
+			sev := Warning
+			if app.ExtensionVersion == "~1" || app.ExtensionVersion == "~2" {
+				sev = Critical
+			}
+			findings = append(findings, FunctionsFinding{
+				Severity: sev, Category: "Outdated Runtime Version",
+				FunctionApp: app.Name, ResourceGrp: app.ResourceGroup,
+				Description:    fmt.Sprintf("Functions extension version is %s (recommended: ~4)", app.ExtensionVersion),
+				Recommendation: "Upgrade to Functions runtime v4 for latest features, security patches, and performance improvements.",
+			})
+		}
+
+		if app.RuntimeVersion != "" && app.Runtime != "" {
+			if current, ok := currentRuntimeVersions[app.Runtime]; ok {
+				if !strings.Contains(app.RuntimeVersion, strings.TrimPrefix(current, "~")) &&
+					!strings.Contains(app.RuntimeVersion, strings.TrimPrefix(current, "v")) &&
+					app.RuntimeVersion != current {
+					findings = append(findings, FunctionsFinding{
+						Severity: Info, Category: "Runtime Version",
+						FunctionApp: app.Name, ResourceGrp: app.ResourceGroup,
+						Description:    fmt.Sprintf("Runtime %s version %s (current recommended: %s)", app.Runtime, app.RuntimeVersion, current),
+						Recommendation: fmt.Sprintf("Consider upgrading %s runtime to %s for latest features and security patches.", app.Runtime, current),
+					})
+				}
+			}
+		}
+
+		if !app.HTTPSOnly {
+			findings = append(findings, FunctionsFinding{
+				Severity: Warning, Category: "HTTPS Not Enforced",
+				FunctionApp: app.Name, ResourceGrp: app.ResourceGroup,
+				Description:    "HTTPS-only is not enabled — HTTP traffic is allowed",
+				Recommendation: "Enable HTTPS Only to ensure all traffic is encrypted in transit.",
+			})
+		}
+
+		if !app.HasManagedIdentity {
+			findings = append(findings, FunctionsFinding{
+				Severity: Warning, Category: "No Managed Identity",
+				FunctionApp: app.Name, ResourceGrp: app.ResourceGroup,
+				Description:    "No managed identity configured — likely using connection strings or keys for auth",
+				Recommendation: "Enable system-assigned or user-assigned managed identity for secure, keyless authentication to Azure services.",
+			})
+		}
+
+		if !app.IsConsumptionPlan && !app.AlwaysOn {
+			findings = append(findings, FunctionsFinding{
+				Severity: Warning, Category: "Always-On Disabled",
+				FunctionApp: app.Name, ResourceGrp: app.ResourceGroup,
+				Description:    "Always-On is disabled on dedicated/premium plan — may cause cold starts",
+				Recommendation: "Enable Always-On for dedicated/premium plans to avoid cold starts and idle timeouts.",
+			})
+		}
+
+		if app.IsConsumptionPlan {
+			findings = append(findings, FunctionsFinding{
+				Severity: Info, Category: "Consumption Plan",
+				FunctionApp: app.Name, ResourceGrp: app.ResourceGroup,
+				Description:    "Running on Consumption plan — subject to cold starts and 5-minute timeout",
+				Recommendation: "Consider Premium plan (EP1+) if you need predictable latency, VNET integration, or longer execution times.",
+			})
+		}
+
+		if app.IsPremiumPlan && !app.HasVNETIntegration {
+			findings = append(findings, FunctionsFinding{
+				Severity: Info, Category: "Premium Without VNET",
+				FunctionApp: app.Name, ResourceGrp: app.ResourceGroup,
+				Description:    "Running on Premium plan but no VNET integration configured",
+				Recommendation: "Premium plans support VNET integration — configure it if you need private access to backend services.",
+			})
+		}
+
+		if app.MinTLSVersion != "" && app.MinTLSVersion != "1.2" && app.MinTLSVersion != "1.3" {
+			findings = append(findings, FunctionsFinding{
+				Severity: Warning, Category: "Outdated TLS Version",
+				FunctionApp: app.Name, ResourceGrp: app.ResourceGroup,
+				Description:    fmt.Sprintf("Minimum TLS version is %s", app.MinTLSVersion),
+				Recommendation: "Set minimum TLS version to 1.2 or higher for security compliance.",
+			})
+		}
+
+		if app.State != "" && !strings.EqualFold(app.State, "Running") {
+			findings = append(findings, FunctionsFinding{
+				Severity: Info, Category: "Not Running",
+				FunctionApp: app.Name, ResourceGrp: app.ResourceGroup,
+				Description:    fmt.Sprintf("Function App state: %s", app.State),
+				Recommendation: "Review if this Function App is still needed. Delete if unused to reduce clutter.",
+			})
+		}
+
+		if app.RemoteDebuggingEnabled {
+			findings = append(findings, FunctionsFinding{
+				Severity: Critical, Category: "Remote Debugging Enabled",
+				FunctionApp: app.Name, ResourceGrp: app.ResourceGroup,
+				Description:    "Remote debugging is enabled in production",
+				Recommendation: "Disable remote debugging — it opens additional ports and should only be used during active debugging sessions.",
+			})
+		}
+
+		if strings.EqualFold(app.FtpsState, "AllAllowed") {
+			findings = append(findings, FunctionsFinding{
+				Severity: Warning, Category: "FTP Allowed",
+				FunctionApp: app.Name, ResourceGrp: app.ResourceGroup,
+				Description:    "Plain FTP is allowed (not just FTPS)",
+				Recommendation: "Set FTP state to 'FtpsOnly' or 'Disabled' to prevent unencrypted file transfers.",
+			})
+		}
+	}
+	return findings
 }
 
 func printFunctionsTable(r FunctionsReport) {

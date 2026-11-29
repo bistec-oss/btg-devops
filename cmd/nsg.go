@@ -10,6 +10,7 @@ import (
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/network/armnetwork/v4"
+	"github.com/chanbistec/btg-devops/provider"
 	"github.com/spf13/cobra"
 )
 
@@ -51,6 +52,7 @@ func init() {
 	nsgCmd.Flags().StringVar(&flagSubscriptionID, "subscription-id", "", "Azure Subscription ID (overrides AZURE_SUBSCRIPTION_ID env var)")
 	nsgCmd.Flags().StringVar(&flagResourceGroup, "resource-group", "", "Filter by resource group (optional)")
 	nsgCmd.Flags().StringVar(&flagOutput, "output", "table", "Output format: table or json")
+	provider.Register("azure", nsgProviderAdapter{})
 }
 
 // Management ports considered dangerous when open to the internet
@@ -77,9 +79,27 @@ func runNSG(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("azure auth failed: %w", err)
 	}
 
+	report, err := computeNSGFindings(ctx, cred, subID)
+	if err != nil {
+		return err
+	}
+
+	switch flagOutput {
+	case "json":
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(report)
+	default:
+		printNSGTable(report)
+	}
+
+	return nil
+}
+
+func computeNSGFindings(ctx context.Context, cred *azidentity.DefaultAzureCredential, subID string) (NSGReport, error) {
 	nsgClient, err := armnetwork.NewSecurityGroupsClient(subID, cred, nil)
 	if err != nil {
-		return fmt.Errorf("creating NSG client: %w", err)
+		return NSGReport{}, fmt.Errorf("creating NSG client: %w", err)
 	}
 
 	fmt.Fprintf(os.Stderr, "Fetching NSGs for subscription %s...\n", subID)
@@ -88,7 +108,7 @@ func runNSG(cmd *cobra.Command, args []string) error {
 	for pager.More() {
 		page, err := pager.NextPage(ctx)
 		if err != nil {
-			return fmt.Errorf("listing NSGs: %w", err)
+			return NSGReport{}, fmt.Errorf("listing NSGs: %w", err)
 		}
 		nsgs = append(nsgs, page.Value...)
 	}
@@ -249,17 +269,145 @@ func runNSG(cmd *cobra.Command, args []string) error {
 		Summary:  summary,
 		Findings: findings,
 	}
+	return report, nil
+}
 
-	switch flagOutput {
-	case "json":
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetIndent("", "  ")
-		return enc.Encode(report)
-	default:
-		printNSGTable(report)
+// AnalyzeNSGFindings runs NSG checks on pre-fetched data — no Azure calls.
+func AnalyzeNSGFindings(nsgs []*armnetwork.SecurityGroup) []NSGFinding {
+	var findings []NSGFinding
+	for _, nsg := range nsgs {
+		name := deref(nsg.Name)
+		rg := extractResourceGroup(deref(nsg.ID))
+		props := nsg.Properties
+		if props == nil {
+			continue
+		}
+
+		subnetCount, nicCount := 0, 0
+		if props.Subnets != nil {
+			subnetCount = len(props.Subnets)
+		}
+		if props.NetworkInterfaces != nil {
+			nicCount = len(props.NetworkInterfaces)
+		}
+		if subnetCount == 0 && nicCount == 0 {
+			findings = append(findings, NSGFinding{
+				Severity: Warning, Category: "Unassociated NSG",
+				NSGName: name, ResourceGroup: rg,
+				Description:    "NSG is not associated with any subnet or network interface",
+				Recommendation: "Remove unused NSGs or associate them with appropriate resources.",
+			})
+		}
+
+		var allRules []*armnetwork.SecurityRule
+		if props.SecurityRules != nil {
+			allRules = append(allRules, props.SecurityRules...)
+		}
+
+		for _, rule := range allRules {
+			if rule.Properties == nil || rule.Name == nil {
+				continue
+			}
+			rp := rule.Properties
+			ruleName := *rule.Name
+
+			if rp.Access == nil || *rp.Access != armnetwork.SecurityRuleAccessAllow {
+				continue
+			}
+			if rp.Direction == nil || *rp.Direction != armnetwork.SecurityRuleDirectionInbound {
+				continue
+			}
+
+			srcAddr := deref(rp.SourceAddressPrefix)
+			dstPort := deref(rp.DestinationPortRange)
+			protocol := ""
+			if rp.Protocol != nil {
+				protocol = string(*rp.Protocol)
+			}
+
+			isFromInternet := srcAddr == "*" || strings.EqualFold(srcAddr, "Internet") || srcAddr == "0.0.0.0/0"
+
+			if isFromInternet && (dstPort == "*" || strings.EqualFold(protocol, "*")) {
+				findings = append(findings, NSGFinding{
+					Severity: Critical, Category: "Any-Any Allow Rule",
+					NSGName: name, ResourceGroup: rg, RuleName: ruleName,
+					Description:    fmt.Sprintf("Rule allows ALL inbound traffic from %s on port %s (protocol: %s)", srcAddr, dstPort, protocol),
+					Recommendation: "Restrict source addresses and destination ports to only what is needed.",
+				})
+				continue
+			}
+
+			if isFromInternet {
+				portStrs := collectPortStrings(rp.DestinationPortRange, rp.DestinationPortRanges)
+				openPorts := parsePortRangesFromStrings(portStrs)
+				for port, svcName := range dangerousPorts {
+					if portInRanges(port, openPorts) {
+						findings = append(findings, NSGFinding{
+							Severity: Critical, Category: "Management Port Open to Internet",
+							NSGName: name, ResourceGroup: rg, RuleName: ruleName,
+							Description:    fmt.Sprintf("Port %d (%s) is open to the internet (source: %s)", port, svcName, srcAddr),
+							Recommendation: fmt.Sprintf("Restrict %s (port %d) access to specific IP addresses or use a VPN/bastion.", svcName, port),
+						})
+					}
+				}
+			}
+
+			if isFromInternet && dstPort != "*" {
+				portStrs2 := collectPortStrings(rp.DestinationPortRange, rp.DestinationPortRanges)
+				openPorts := parsePortRangesFromStrings(portStrs2)
+				hasDangerousPort := false
+				for port := range dangerousPorts {
+					if portInRanges(port, openPorts) {
+						hasDangerousPort = true
+						break
+					}
+				}
+				if !hasDangerousPort {
+					findings = append(findings, NSGFinding{
+						Severity: Warning, Category: "Internet-Facing Rule",
+						NSGName: name, ResourceGroup: rg, RuleName: ruleName,
+						Description:    fmt.Sprintf("Rule allows inbound from internet on port(s) %s", dstPort),
+						Recommendation: "Review if internet access is required; restrict source IPs where possible.",
+					})
+				}
+			}
+		}
 	}
+	return findings
+}
 
-	return nil
+// ---------- provider registration ----------
+
+type nsgProviderAdapter struct{}
+
+func (nsgProviderAdapter) Name() string { return "nsg" }
+
+func (nsgProviderAdapter) Run(ctx context.Context) ([]provider.Finding, error) {
+	subID := getSubscriptionID()
+	if subID == "" {
+		return nil, fmt.Errorf("subscription ID required: set --subscription-id or AZURE_SUBSCRIPTION_ID env var")
+	}
+	cred, err := azidentity.NewDefaultAzureCredential(nil)
+	if err != nil {
+		return nil, fmt.Errorf("azure auth failed: %w", err)
+	}
+	report, err := computeNSGFindings(ctx, cred, subID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]provider.Finding, len(report.Findings))
+	for i, f := range report.Findings {
+		out[i] = provider.Finding{
+			Provider:       "azure",
+			Service:        "NSG",
+			Severity:       provider.Severity(f.Severity),
+			Category:       f.Category,
+			Resource:       f.NSGName,
+			Description:    f.Description,
+			Recommendation: f.Recommendation,
+		}
+	}
+	return out, nil
 }
 
 // ---------- port parsing helpers ----------

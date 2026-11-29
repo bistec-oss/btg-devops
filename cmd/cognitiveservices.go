@@ -10,6 +10,7 @@ import (
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/cognitiveservices/armcognitiveservices"
+	"github.com/chanbistec/btg-devops/provider"
 	"github.com/spf13/cobra"
 )
 
@@ -50,6 +51,7 @@ func init() {
 	cognitiveservicesCmd.Flags().StringVar(&flagSubscriptionID, "subscription-id", "", "Azure Subscription ID (overrides AZURE_SUBSCRIPTION_ID env var)")
 	cognitiveservicesCmd.Flags().StringVar(&flagResourceGroup, "resource-group", "", "Filter by resource group (optional)")
 	cognitiveservicesCmd.Flags().StringVar(&flagOutput, "output", "table", "Output format: table or json")
+	provider.Register("azure", cognitiveServicesProviderAdapter{})
 }
 
 func runCognitiveServices(cmd *cobra.Command, args []string) error {
@@ -64,9 +66,27 @@ func runCognitiveServices(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("azure auth failed: %w", err)
 	}
 
+	report, err := computeCognitiveServicesFindings(ctx, cred, subID)
+	if err != nil {
+		return err
+	}
+
+	switch flagOutput {
+	case "json":
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(report)
+	default:
+		printCognitiveServicesTable(report)
+	}
+
+	return nil
+}
+
+func computeCognitiveServicesFindings(ctx context.Context, cred *azidentity.DefaultAzureCredential, subID string) (CognitiveServicesReport, error) {
 	accountsClient, err := armcognitiveservices.NewAccountsClient(subID, cred, nil)
 	if err != nil {
-		return fmt.Errorf("creating cognitive services client: %w", err)
+		return CognitiveServicesReport{}, fmt.Errorf("creating cognitive services client: %w", err)
 	}
 
 	fmt.Fprintf(os.Stderr, "Fetching Cognitive Services accounts for subscription %s...\n", subID)
@@ -75,7 +95,7 @@ func runCognitiveServices(cmd *cobra.Command, args []string) error {
 	for pager.More() {
 		page, err := pager.NextPage(ctx)
 		if err != nil {
-			return fmt.Errorf("listing cognitive services accounts: %w", err)
+			return CognitiveServicesReport{}, fmt.Errorf("listing cognitive services accounts: %w", err)
 		}
 		accounts = append(accounts, page.Value...)
 	}
@@ -282,7 +302,7 @@ func runCognitiveServices(cmd *cobra.Command, args []string) error {
 					Category:       "No Deployments",
 					AccountName:    name,
 					ResourceGroup:  rg,
-					Description:    fmt.Sprintf("OpenAI/AI Services account has no model deployments — may be unused"),
+					Description:    "OpenAI/AI Services account has no model deployments — may be unused",
 					Recommendation: "Delete unused accounts to avoid unnecessary costs and reduce attack surface.",
 				})
 			}
@@ -322,17 +342,149 @@ func runCognitiveServices(cmd *cobra.Command, args []string) error {
 		Summary:  summary,
 		Findings: findings,
 	}
+	return report, nil
+}
 
-	switch flagOutput {
-	case "json":
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetIndent("", "  ")
-		return enc.Encode(report)
-	default:
-		printCognitiveServicesTable(report)
+// AnalyzeCogServicesFindings runs cognitive services checks — no Azure calls.
+// Skips deployment checks (require Azure client).
+func AnalyzeCogServicesFindings(accounts []*armcognitiveservices.Account) []CognitiveServicesFinding {
+	var findings []CognitiveServicesFinding
+	for _, acct := range accounts {
+		name := deref(acct.Name)
+		rg := extractResourceGroup(deref(acct.ID))
+		props := acct.Properties
+		kind := ""
+		if acct.Kind != nil {
+			kind = *acct.Kind
+		}
+		if props == nil {
+			continue
+		}
+
+		if props.PublicNetworkAccess != nil && *props.PublicNetworkAccess == armcognitiveservices.PublicNetworkAccessEnabled {
+			findings = append(findings, CognitiveServicesFinding{
+				Severity: Warning, Category: "Public Network Access",
+				AccountName: name, ResourceGroup: rg,
+				Description:    fmt.Sprintf("Public network access is enabled on %s account", kind),
+				Recommendation: "Disable public network access and use private endpoints for secure connectivity.",
+			})
+		}
+
+		if len(props.PrivateEndpointConnections) == 0 {
+			findings = append(findings, CognitiveServicesFinding{
+				Severity: Warning, Category: "No Private Endpoint",
+				AccountName: name, ResourceGroup: rg,
+				Description:    "No private endpoint connections configured",
+				Recommendation: "Configure private endpoints to restrict access to your virtual network.",
+			})
+		}
+
+		if acct.Identity == nil || acct.Identity.Type == nil {
+			findings = append(findings, CognitiveServicesFinding{
+				Severity: Warning, Category: "No Managed Identity",
+				AccountName: name, ResourceGroup: rg,
+				Description:    "No managed identity configured — using key-based auth only",
+				Recommendation: "Enable system-assigned or user-assigned managed identity for secure, keyless authentication.",
+			})
+		}
+
+		if props.Encryption == nil || props.Encryption.KeySource == nil ||
+			*props.Encryption.KeySource == armcognitiveservices.KeySourceMicrosoftCognitiveServices {
+			findings = append(findings, CognitiveServicesFinding{
+				Severity: Info, Category: "No Customer-Managed Key",
+				AccountName: name, ResourceGroup: rg,
+				Description:    "Using platform-managed encryption key (not customer-managed)",
+				Recommendation: "Consider using customer-managed keys in Azure Key Vault for enhanced control over data encryption.",
+			})
+		}
+
+		if props.NetworkACLs == nil {
+			findings = append(findings, CognitiveServicesFinding{
+				Severity: Warning, Category: "No Network Rules",
+				AccountName: name, ResourceGroup: rg,
+				Description:    "No network ACL rules configured — default access from all networks",
+				Recommendation: "Configure network rules to restrict access to specific IP ranges or virtual networks.",
+			})
+		} else if props.NetworkACLs.DefaultAction != nil && *props.NetworkACLs.DefaultAction == armcognitiveservices.NetworkRuleActionAllow {
+			findings = append(findings, CognitiveServicesFinding{
+				Severity: Warning, Category: "Permissive Network Default",
+				AccountName: name, ResourceGroup: rg,
+				Description:    "Network default action is Allow — all networks can access this account",
+				Recommendation: "Set the default network action to Deny and add specific allow rules for trusted networks.",
+			})
+		}
+
+		if props.RestrictOutboundNetworkAccess != nil && !*props.RestrictOutboundNetworkAccess {
+			findings = append(findings, CognitiveServicesFinding{
+				Severity: Info, Category: "Outbound Access Not Restricted",
+				AccountName: name, ResourceGroup: rg,
+				Description:    "Outbound network access is not restricted",
+				Recommendation: "Restrict outbound network access to prevent data exfiltration.",
+			})
+		}
+
+		if props.DisableLocalAuth == nil || !*props.DisableLocalAuth {
+			findings = append(findings, CognitiveServicesFinding{
+				Severity: Info, Category: "Local Auth Enabled",
+				AccountName: name, ResourceGroup: rg,
+				Description:    "Key-based (local) authentication is enabled",
+				Recommendation: "Disable local authentication and use Azure AD for all access to reduce key exposure risk.",
+			})
+		}
+
+		if props.ProvisioningState != nil && *props.ProvisioningState != armcognitiveservices.ProvisioningStateSucceeded {
+			findings = append(findings, CognitiveServicesFinding{
+				Severity: Critical, Category: "Provisioning Issue",
+				AccountName: name, ResourceGroup: rg,
+				Description:    fmt.Sprintf("Account provisioning state is '%s' (not Succeeded)", *props.ProvisioningState),
+				Recommendation: "Investigate the provisioning issue; the account may not be functional.",
+			})
+		}
+
+		if acct.SKU != nil && acct.SKU.Name != nil && strings.EqualFold(*acct.SKU.Name, "F0") {
+			findings = append(findings, CognitiveServicesFinding{
+				Severity: Info, Category: "Free Tier",
+				AccountName: name, ResourceGroup: rg,
+				Description:    "Account is on Free (F0) tier — limited throughput and features",
+				Recommendation: "Upgrade to a paid tier (S0+) for production workloads to ensure SLA coverage and higher limits.",
+			})
+		}
 	}
+	return findings
+}
 
-	return nil
+// ---------- provider registration ----------
+
+type cognitiveServicesProviderAdapter struct{}
+
+func (cognitiveServicesProviderAdapter) Name() string { return "cognitiveservices" }
+
+func (cognitiveServicesProviderAdapter) Run(ctx context.Context) ([]provider.Finding, error) {
+	subID := getSubscriptionID()
+	if subID == "" {
+		return nil, fmt.Errorf("subscription ID required: set --subscription-id or AZURE_SUBSCRIPTION_ID env var")
+	}
+	cred, err := azidentity.NewDefaultAzureCredential(nil)
+	if err != nil {
+		return nil, fmt.Errorf("azure auth failed: %w", err)
+	}
+	report, err := computeCognitiveServicesFindings(ctx, cred, subID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]provider.Finding, len(report.Findings))
+	for i, f := range report.Findings {
+		out[i] = provider.Finding{
+			Provider:       "azure",
+			Service:        "Cognitive Services",
+			Severity:       provider.Severity(f.Severity),
+			Category:       f.Category,
+			Resource:       f.AccountName,
+			Description:    f.Description,
+			Recommendation: f.Recommendation,
+		}
+	}
+	return out, nil
 }
 
 func printCognitiveServicesTable(r CognitiveServicesReport) {
